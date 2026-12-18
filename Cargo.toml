@@ -1,0 +1,14 @@
+[package]
+name = "omen-rgb"
+version = "0.1.0"
+edition = "2024"
+description = "Reactive controller for HP OMEN outer lighting and OEM RTX 4080 Super diamond RGB"
+license = "Apache-2.0"
+build = "build.rs"
+
+[dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
