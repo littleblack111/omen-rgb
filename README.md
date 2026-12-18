@@ -24,6 +24,10 @@ src/gpu.rs                GpuDiamond, GPU modes/themes, raw i2c-dev ioctl
 src/outer.rs              OuterLight, TracerLED LEDs / effects
 src/controller.rs         Frame, FrameOptions, combined Controller
 src/stream.rs             Stream, StreamConfig, FrameSender
+src/reactive.rs           SourceHandle, shared reactive source state
+src/wallpaper.rs          wallpaper palette load/discover/watch
+src/music.rs              PipeWire sink-monitor capture + band analyzer
+src/screen.rs             XDG portal ScreenCast + PipeWire screen sampler
 src/main.rs               CLI
 ```
 
@@ -33,12 +37,16 @@ src/main.rs               CLI
   buses under `/sys/class/i2c-dev/`.
 - `pkg-config` and `libhidapi-libusb` development headers, plus a C++17
   compiler (for `build.rs`).
+- PipeWire development headers (`libpipewire-0.3` via `pkg-config`) for the
+  `music` and `screen` sources.
+- `xdg-desktop-portal` with a ScreenCast-capable backend (for example
+  `xdg-desktop-portal-hyprland`) for `screen`.
 - Rust (edition 2024; Cargo).
 
 On Arch:
 
 ```sh
-sudo pacman -S base-devel pkgconf hidapi
+sudo pacman -S base-devel pkgconf hidapi pipewire xdg-desktop-portal
 ```
 
 ## Permissions
@@ -49,6 +57,13 @@ sudo pacman -S base-devel pkgconf hidapi
   udev rules. Root is not required when ACLs are present.
 - **Outer HID**: access to the `103c:84fd` hidraw/USB nodes (again `uaccess`
   ACLs apply here). Root is not required when ACLs are present.
+- **PipeWire**: `music` captures the default sink monitor in the user's
+  PipeWire session.
+- **Screen capture**: the first `screen` run opens the desktop portal's share
+  dialog. The portal's restore token is stored (mode `0600`) at
+  `$XDG_STATE_HOME/omen-rgb/screencast-restore-token` (falling back to
+  `~/.local/state/omen-rgb/screencast-restore-token`) and reused automatically;
+  `--reset-token` starts a fresh permission flow.
 
 ## GPU diamond details
 
@@ -77,8 +92,9 @@ sudo pacman -S base-devel pkgconf hidapi
 - The C API keeps one `hid_device*` open for the lifetime of the handle instead
   of reopening per report, which makes high-rate streaming efficient.
 - LED ids `1..=8` are supported (named: `front`=1, `chase`=2, `cpu`=4,
-  `fan_bot`=5, `fan_mid`=6, `fan_top`=7). Upstream's `all` LED was omitted
-  because its color indexing is out of bounds.
+  `fan_bot`=5, `fan_mid`=6, `fan_top`=7; ids 3 and 8 are numeric-only).
+  Upstream's `all` LED was omitted because its color indexing is out of bounds.
+  `off` turns off all ids `1..=8`.
 
 ## Library usage
 
@@ -144,6 +160,55 @@ fn main() -> Result<(), omen_rgb::Error> {
 
 State persists after a stream stops (lights stay at the last rendered frame).
 
+### Reactive sources
+
+Sources push `Frame`s into a `Stream`'s `FrameSender` from their own worker
+thread and are controlled through a `SourceHandle` (`frames()`, `last_error()`,
+`is_finished()`, `stop()`; dropping also stops and joins).
+
+```rust
+use omen_rgb::{
+	Controller, MusicConfig, Palette, ScreenConfig, Stream, StreamConfig, music, screen,
+};
+
+fn main() -> Result<(), omen_rgb::Error> {
+	let mut stream = Stream::spawn(Controller::open()?, StreamConfig::default())?;
+
+	// Wallpaper palette: one-shot or watched for changes.
+	let palette = Palette::discover(Some("auto"))?;
+	stream.sender().send(palette.frame());
+
+	// Live audio-reactive frames from the default PipeWire sink monitor.
+	let mut audio = music::spawn(stream.sender(), MusicConfig::default())?;
+	// ... or screen colors via XDG portal ScreenCast + PipeWire.
+	let mut screen_source = screen::spawn(
+		stream.sender(),
+		ScreenConfig {
+			token_path: ScreenConfig::default_token_path(),
+			..ScreenConfig::default()
+		},
+	)?;
+
+	audio.stop();
+	screen_source.stop();
+	stream.stop();
+	Ok(())
+}
+```
+
+- **Wallpapers** (`Palette`): reads skwd-wall JSON, wallust/pywal JSON or hex
+  lists, and matugen JSON (including nested `dark`/`light` roles). `discover`
+  searches `skwd` → `wallust`/`pywal` → `matugen`; colors are mapped with the
+  primary color on the GPU diamond and the rest cycling across the named outer
+  LEDs. `wallpaper::watch` polls the file and emits updated frames.
+- **Music** (`music::spawn`): captures the default sink monitor over PipeWire,
+  splits the signal into low/mid/high bands, and maps them to the GPU and outer
+  LEDs. Default 30 fps.
+- **Screen** (`screen::spawn`): negotiates a monitor ScreenCast session through
+  the XDG portal, samples a grid of the PipeWire video frames (honoring pixel
+  format, stride, and chunk offsets), and emits a boosted/smoothed solid color.
+  Default 10 fps, 32×18 sample grid.
+
 ## CLI
 
 Run `omen-rgb --help` for the full usage. Common commands:
@@ -160,7 +225,10 @@ omen-rgb outer fan_top on off
 omen-rgb outer front on breathing medium ocean
 
 omen-rgb all static 255 255 255
-omen-rgb off
+omen-rgb all static 255 255 255 --no-gpu
+omen-rgb off                 # GPU + outer LEDs 1-8
+omen-rgb off --no-gpu        # outer LEDs 1-8 only
+omen-rgb off --no-outer      # GPU diamond only
 
 # Built-in hue-cycling demo (no --seconds: run until interrupted)
 omen-rgb stream --fps 30 --seconds 5
@@ -170,10 +238,21 @@ omen-rgb stream --fps 30 --seconds 5
 #   21 values  GPU + 6 named outer LEDs  (front, chase, cpu, fan_bot, fan_mid, fan_top)
 #   27 values  GPU + outer LEDs 1-8
 omen-rgb stream --stdin --fps 60 < frames.txt
+
+# Reactive sources (--seconds 0 / omitted runs until interrupted)
+omen-rgb wallpaper                 # apply discovered wallpaper palette
+omen-rgb wallpaper --path ~/.cache/skwd-wall-v2/colors.json
+omen-rgb wallpaper --watch --interval-ms 500
+omen-rgb music --fps 30 --sensitivity 8
+omen-rgb screen                    # first run asks via portal; token reused
+omen-rgb screen --token-path ~/.local/state/omen-rgb/screencast-restore-token --reset-token
 ```
 
-Global `--bus N` forces the GPU I2C bus. `stream` supports `--no-gpu`,
-`--no-outer`, `--gpu-repeats`, `--gpu-delay-ms`, and `--brightness`.
+Global `--bus N` forces the GPU I2C bus. `all`, `off`, `stream`, and the
+reactive commands support `--no-gpu` / `--no-outer` and `--brightness 0-255`
+(where applicable). `off` targets every outer LED id `1..=8`, and opens/applies
+to the available device even if the GPU is missing; `all` behaves the same
+way. `stream` also supports `--gpu-repeats` and `--gpu-delay-ms`.
 
 ## Provenance and licenses
 

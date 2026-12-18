@@ -66,6 +66,36 @@ impl Rgb {
             b: ((b + m) * 255.0).round() as u8,
         }
     }
+
+    pub fn to_hsv(
+        self,
+    ) -> (
+        f32,
+        f32,
+        f32,
+    ) {
+        let r = f32::from(self.r) / 255.0;
+        let g = f32::from(self.g) / 255.0;
+        let b = f32::from(self.b) / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        let hue = if delta <= f32::EPSILON {
+            0.0
+        } else if max == r {
+            60.0 * ((g - b) / delta).rem_euclid(6.0)
+        } else if max == g {
+            60.0 * ((b - r) / delta + 2.0)
+        } else {
+            60.0 * ((r - g) / delta + 4.0)
+        };
+        let saturation = if max <= f32::EPSILON { 0.0 } else { delta / max };
+        (
+            hue.rem_euclid(360.0),
+            saturation,
+            max,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -156,5 +186,34 @@ mod tests {
             ),
             Rgb::OFF
         );
+    }
+
+    #[test]
+    fn rgb_to_hsv_round_trips_primaries() {
+        let (hue, saturation, value) = Rgb::new(
+            255, 0, 0,
+        )
+        .to_hsv();
+        assert!((hue - 0.0).abs() < 0.01);
+        assert!((saturation - 1.0).abs() < 0.01);
+        assert!((value - 1.0).abs() < 0.01);
+
+        let (hue, saturation, _) = Rgb::new(
+            0, 255, 0,
+        )
+        .to_hsv();
+        assert!((hue - 120.0).abs() < 0.01);
+        assert!((saturation - 1.0).abs() < 0.01);
+
+        let (hue, saturation, _) = Rgb::new(
+            0, 0, 255,
+        )
+        .to_hsv();
+        assert!((hue - 240.0).abs() < 0.01);
+        assert!((saturation - 1.0).abs() < 0.01);
+
+        let (_, saturation, value) = Rgb::WHITE.to_hsv();
+        assert!(saturation.abs() < 0.01);
+        assert!((value - 1.0).abs() < 0.01);
     }
 }

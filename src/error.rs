@@ -21,6 +21,9 @@ pub enum Error {
     },
     OuterOpen,
     OuterWrite,
+    PipeWire(String),
+    Portal(String),
+    Palette(String),
     InvalidArgument(String),
 }
 
@@ -69,6 +72,18 @@ impl fmt::Display for Error {
             Self::OuterWrite => write!(
                 f,
                 "failed to write HP TracerLED HID report"
+            ),
+            Self::PipeWire(msg) => write!(
+                f,
+                "PipeWire error: {msg}"
+            ),
+            Self::Portal(msg) => write!(
+                f,
+                "screen capture portal error: {msg}"
+            ),
+            Self::Palette(msg) => write!(
+                f,
+                "wallpaper palette error: {msg}"
             ),
             Self::InvalidArgument(msg) => write!(
                 f,

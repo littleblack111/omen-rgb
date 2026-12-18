@@ -1,5 +1,6 @@
 use std::{
     io::{self, BufRead},
+    path::PathBuf,
     process::ExitCode,
     thread,
     time::{Duration, Instant},
@@ -7,11 +8,15 @@ use std::{
 
 use omen_rgb::{
     Controller, Error, Frame, FrameOptions, FrameSender, GpuDiamond, GpuMode, GpuSpeed, GpuState,
-    GpuTheme, OuterAnimation, OuterLed, OuterLight, OuterPower, OuterSpeed, OuterTheme, Rgb,
-    Stream, StreamConfig,
+    GpuTheme, MusicConfig, OuterAnimation, OuterLed, OuterLight, OuterPower, OuterSpeed,
+    OuterTheme, Palette, Rgb, ScreenConfig, SourceHandle, Stream, StreamConfig,
     gpu::format_word,
+    music, screen,
     stream::{DEFAULT_FPS, DEFAULT_STREAM_GPU_REPEATS},
+    wallpaper,
 };
+
+const DEFAULT_WALLPAPER_INTERVAL_MS: u64 = 500;
 
 const USAGE: &str = "\
 omen-rgb - control HP OMEN outer lighting and GPU diamond RGB
@@ -46,8 +51,9 @@ OUTER (HP TracerLED HID 103c:84fd):
       theme: custom <R G B> [...] (1-6 colors) | galaxy | volcano | jungo | ocean | unicorn
 
 COMBINED:
-  all static <R> <G> <B> [--brightness <0-255>]   GPU + all named outer LEDs
-  off                                             GPU + named outer LEDs off
+  all static <R> <G> <B> [--brightness <0-255>] [--no-gpu] [--no-outer]
+                                                  GPU + all named outer LEDs
+  off [--no-gpu] [--no-outer]                     GPU + outer LEDs 1-8 off
   stream [--fps <N>] [--seconds <S>] [--stdin] [--no-gpu] [--no-outer]
          [--gpu-repeats <N>] [--gpu-delay-ms <MS>] [--brightness <0-255>]
       Built-in hue-cycling demo on the GPU diamond and outer LEDs, or with
@@ -56,6 +62,25 @@ COMBINED:
         21 values  GPU + 6 named outer LEDs  (front, chase, cpu, fan_bot, fan_mid, fan_top)
         27 values  GPU + outer LEDs 1-8
       --seconds 0 (default) runs the demo until interrupted.
+
+REACTIVE:
+  wallpaper [--path <FILE>] [--source auto|skwd|wallust|matugen]
+            [--watch] [--interval-ms <MS>] [--seconds <S>] [--fps <N>]
+            [--no-gpu] [--no-outer] [--brightness <0-255>]
+      Load a wallpaper palette (default: auto-discover skwd-wall, wallust/pywal
+      or matugen) and paint the GPU diamond + outer LEDs. With --watch poll the
+      palette file and re-apply on changes (default interval 500 ms).
+  music [--fps <N>] [--sensitivity <F>] [--seconds <S>] [--no-gpu]
+        [--no-outer] [--brightness <0-255>]
+      Capture the default PipeWire audio sink monitor and react to music bands.
+      Default fps 30, sensitivity 8.0.
+  screen [--fps <N>] [--token-path <FILE>] [--reset-token] [--seconds <S>]
+         [--no-gpu] [--no-outer] [--brightness <0-255>]
+      Capture screen colors through the XDG Desktop Portal ScreenCast session
+      and PipeWire, reusing a saved restore token. The first run opens the
+      portal permission dialog. Default fps 10.
+      Reactive --seconds 0 (default) runs until interrupted; --token-path
+      defaults to $XDG_STATE_HOME/omen-rgb/screencast-restore-token.
 ";
 
 enum CliError {
@@ -140,14 +165,19 @@ fn run() -> Result<(), CliError> {
         "all" => cmd_all(
             rest, bus,
         ),
-        "off" => {
-            if let Some(extra) = rest.first() {
-                return Err(CliError::Usage(format!("unexpected argument for off: {extra}")));
-            }
-            Controller::open_with_bus(bus)?.all_off()?;
-            Ok(())
-        }
+        "off" => cmd_off(
+            rest, bus,
+        ),
         "stream" => cmd_stream(
+            rest, bus,
+        ),
+        "wallpaper" => cmd_wallpaper(
+            rest, bus,
+        ),
+        "music" => cmd_music(
+            rest, bus,
+        ),
+        "screen" => cmd_screen(
             rest, bus,
         ),
         other => Err(CliError::Usage(format!("unknown command: {other}"))),
@@ -395,25 +425,31 @@ fn cmd_all(args: &[String], bus: Option<u32>) -> Result<(), CliError> {
     if args.first().map(String::as_str) != Some("static") {
         return Err(
             CliError::Usage(
-                "usage: omen-rgb all static <R> <G> <B> [--brightness <0-255>]".to_owned(),
+                "usage: omen-rgb all static <R> <G> <B> [--brightness <0-255>] [--no-gpu] [--no-outer]"
+                    .to_owned(),
             ),
         );
     }
     let opts = Opts::parse(
         &args[1..],
         &["--brightness"],
-        &[],
+        &["--no-gpu", "--no-outer"],
     )?;
     if opts.positional.len() != 3 {
         return Err(
             CliError::Usage(
-                "usage: omen-rgb all static <R> <G> <B> [--brightness <0-255>]".to_owned(),
+                "usage: omen-rgb all static <R> <G> <B> [--brightness <0-255>] [--no-gpu] [--no-outer]"
+                    .to_owned(),
             ),
         );
     }
     let color = parse_rgb(&opts.positional)?;
     let brightness = parse_brightness(&opts)?;
-    let mut controller = Controller::open_with_bus(bus)?;
+    let (mut controller, open_error) = open_available_controller(
+        bus,
+        opts.flag("--no-gpu"),
+        opts.flag("--no-outer"),
+    )?;
     let options = FrameOptions {
         gpu_brightness: brightness,
         ..FrameOptions::default()
@@ -422,7 +458,80 @@ fn cmd_all(args: &[String], bus: Option<u32>) -> Result<(), CliError> {
         &Frame::solid(color),
         &options,
     )?;
+    if let Some(err) = open_error {
+        return Err(err.into());
+    }
     Ok(())
+}
+
+fn cmd_off(args: &[String], bus: Option<u32>) -> Result<(), CliError> {
+    let opts = Opts::parse(
+        args,
+        &[],
+        &["--no-gpu", "--no-outer"],
+    )?;
+    if let Some(extra) = opts.positional.first() {
+        return Err(CliError::Usage(format!("unexpected argument for off: {extra}")));
+    }
+    let (mut controller, open_error) = open_available_controller(
+        bus,
+        opts.flag("--no-gpu"),
+        opts.flag("--no-outer"),
+    )?;
+    controller.all_off()?;
+    if let Some(err) = open_error {
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn open_available_controller(
+    bus: Option<u32>,
+    no_gpu: bool,
+    no_outer: bool,
+) -> Result<
+    (
+        Controller,
+        Option<Error>,
+    ),
+    CliError,
+> {
+    if no_gpu && no_outer {
+        return Err(CliError::Usage("--no-gpu and --no-outer cannot be combined".to_owned()));
+    }
+    let mut open_error = None;
+    let gpu = if no_gpu {
+        None
+    } else {
+        match GpuDiamond::open(bus) {
+            Ok(gpu) => Some(gpu),
+            Err(err) => {
+                open_error = Some(err);
+                None
+            }
+        }
+    };
+    let outer = if no_outer {
+        None
+    } else {
+        match OuterLight::open() {
+            Ok(outer) => Some(outer),
+            Err(err) => {
+                if open_error.is_none() {
+                    open_error = Some(err);
+                }
+                None
+            }
+        }
+    };
+    Ok(
+        (
+            Controller::from_parts(
+                gpu, outer,
+            ),
+            open_error,
+        ),
+    )
 }
 
 fn cmd_stream(args: &[String], bus: Option<u32>) -> Result<(), CliError> {
@@ -434,23 +543,11 @@ fn cmd_stream(args: &[String], bus: Option<u32>) -> Result<(), CliError> {
     if let Some(extra) = opts.positional.first() {
         return Err(CliError::Usage(format!("unexpected argument for stream: {extra}")));
     }
-    let fps = match opts.value("--fps") {
-        Some(value) => parse_u32(
-            value, "fps",
-        )?,
-        None => DEFAULT_FPS,
-    };
-    if fps == 0 || fps > 240 {
-        return Err(CliError::Usage(format!("fps must be between 1 and 240, got {fps}")));
-    }
-    let seconds = match opts.value("--seconds") {
-        Some(value) => value
-            .parse::<f64>()
-            .ok()
-            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-            .ok_or_else(|| CliError::Usage(format!("invalid seconds: {value}")))?,
-        None => 0.0,
-    };
+    let fps = parse_fps(
+        &opts,
+        DEFAULT_FPS,
+    )?;
+    let seconds = parse_seconds(&opts)?;
     let gpu_repeats = match opts.value("--gpu-repeats") {
         Some(value) => parse_u32(
             value,
@@ -513,6 +610,240 @@ fn cmd_stream(args: &[String], bus: Option<u32>) -> Result<(), CliError> {
 
     stream.stop();
     result?;
+    if let Some(err) = stream.last_error() {
+        return Err(CliError::Run(format!("stream output error: {err}")));
+    }
+    Ok(())
+}
+
+fn cmd_wallpaper(args: &[String], bus: Option<u32>) -> Result<(), CliError> {
+    let opts = Opts::parse(
+        args,
+        &["--path", "--source", "--interval-ms", "--seconds", "--fps", "--brightness"],
+        &["--watch", "--no-gpu", "--no-outer"],
+    )?;
+    if let Some(extra) = opts.positional.first() {
+        return Err(CliError::Usage(format!("unexpected argument for wallpaper: {extra}")));
+    }
+    let watch = opts.flag("--watch");
+    if !watch && opts.value("--seconds").is_some() {
+        return Err(CliError::Usage("--seconds only applies with --watch".to_owned()));
+    }
+    if !watch && opts.value("--fps").is_some() {
+        return Err(CliError::Usage("--fps only applies with --watch".to_owned()));
+    }
+    if !watch && opts.value("--interval-ms").is_some() {
+        return Err(CliError::Usage("--interval-ms only applies with --watch".to_owned()));
+    }
+    let path = opts.value("--path");
+    let source = opts.value("--source");
+    if path.is_some() && source.is_some() {
+        return Err(CliError::Usage("--path and --source cannot be combined".to_owned()));
+    }
+    let palette = match path {
+        Some(path) => Palette::load(path)?,
+        None => Palette::discover(source)?,
+    };
+    let brightness = parse_brightness(&opts)?;
+    let no_gpu = opts.flag("--no-gpu");
+    let no_outer = opts.flag("--no-outer");
+    let controller = open_reactive_controller(
+        bus, no_gpu, no_outer,
+    )?;
+    if !watch {
+        let options = FrameOptions {
+            gpu_brightness: brightness,
+            ..FrameOptions::default()
+        };
+        let mut controller = controller;
+        controller.apply_frame(
+            &palette.frame(),
+            &options,
+        )?;
+        return Ok(());
+    }
+    let fps = parse_fps(
+        &opts,
+        DEFAULT_FPS,
+    )?;
+    let seconds = parse_seconds(&opts)?;
+    let interval_ms = match opts.value("--interval-ms") {
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| CliError::Usage(format!("invalid interval-ms: {value}")))?,
+        None => DEFAULT_WALLPAPER_INTERVAL_MS,
+    };
+    let mut stream = Stream::spawn(
+        controller,
+        stream_config(
+            fps, brightness,
+        ),
+    )?;
+    let sender = stream.sender();
+    sender.send(palette.frame());
+    let mut source = wallpaper::watch(
+        palette.path.clone(),
+        sender,
+        Duration::from_millis(interval_ms),
+    )?;
+    wait_for_source(
+        &source, seconds,
+    );
+    finish_reactive(
+        "wallpaper",
+        &mut source,
+        &mut stream,
+    )
+}
+
+fn cmd_music(args: &[String], bus: Option<u32>) -> Result<(), CliError> {
+    let opts = Opts::parse(
+        args,
+        &["--fps", "--sensitivity", "--seconds", "--brightness"],
+        &["--no-gpu", "--no-outer"],
+    )?;
+    if let Some(extra) = opts.positional.first() {
+        return Err(CliError::Usage(format!("unexpected argument for music: {extra}")));
+    }
+    let mut config = MusicConfig::default();
+    config.fps = parse_fps(
+        &opts, config.fps,
+    )?;
+    if let Some(value) = opts.value("--sensitivity") {
+        config.sensitivity = value
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .ok_or_else(|| CliError::Usage(format!("invalid sensitivity: {value}")))?;
+    }
+    let seconds = parse_seconds(&opts)?;
+    let brightness = parse_brightness(&opts)?;
+    let no_gpu = opts.flag("--no-gpu");
+    let no_outer = opts.flag("--no-outer");
+    let controller = open_reactive_controller(
+        bus, no_gpu, no_outer,
+    )?;
+    let fps = config.fps;
+    let mut stream = Stream::spawn(
+        controller,
+        stream_config(
+            fps, brightness,
+        ),
+    )?;
+    let mut source = music::spawn(
+        stream.sender(),
+        config,
+    )?;
+    wait_for_source(
+        &source, seconds,
+    );
+    finish_reactive(
+        "music",
+        &mut source,
+        &mut stream,
+    )
+}
+
+fn cmd_screen(args: &[String], bus: Option<u32>) -> Result<(), CliError> {
+    let opts = Opts::parse(
+        args,
+        &["--fps", "--seconds", "--token-path", "--brightness"],
+        &["--reset-token", "--no-gpu", "--no-outer"],
+    )?;
+    if let Some(extra) = opts.positional.first() {
+        return Err(CliError::Usage(format!("unexpected argument for screen: {extra}")));
+    }
+    let mut config = ScreenConfig::default();
+    config.fps = parse_fps(
+        &opts, config.fps,
+    )?;
+    config.reset_token = opts.flag("--reset-token");
+    if let Some(path) = opts.value("--token-path") {
+        config.token_path = PathBuf::from(path);
+    }
+    let seconds = parse_seconds(&opts)?;
+    let brightness = parse_brightness(&opts)?;
+    let no_gpu = opts.flag("--no-gpu");
+    let no_outer = opts.flag("--no-outer");
+    let controller = open_reactive_controller(
+        bus, no_gpu, no_outer,
+    )?;
+    let fps = config.fps;
+    let mut stream = Stream::spawn(
+        controller,
+        stream_config(
+            fps, brightness,
+        ),
+    )?;
+    let mut source = screen::spawn(
+        stream.sender(),
+        config,
+    )?;
+    wait_for_source(
+        &source, seconds,
+    );
+    finish_reactive(
+        "screen",
+        &mut source,
+        &mut stream,
+    )
+}
+
+fn open_reactive_controller(
+    bus: Option<u32>,
+    no_gpu: bool,
+    no_outer: bool,
+) -> Result<Controller, CliError> {
+    let (controller, open_error) = open_available_controller(
+        bus, no_gpu, no_outer,
+    )?;
+    if let Some(err) = open_error {
+        return Err(err.into());
+    }
+    Ok(controller)
+}
+
+fn stream_config(fps: u32, brightness: u8) -> StreamConfig {
+    StreamConfig {
+        fps,
+        options: FrameOptions {
+            gpu_brightness: brightness,
+            ..StreamConfig::default().options
+        },
+    }
+}
+
+fn wait_for_source(source: &SourceHandle, seconds: f64) {
+    let start = Instant::now();
+    let limit = (seconds > 0.0).then(|| Duration::from_secs_f64(seconds));
+    while !source.is_finished() {
+        let sleep = match limit {
+            Some(limit) => {
+                let elapsed = start.elapsed();
+                if elapsed >= limit {
+                    break;
+                }
+                (limit - elapsed).min(Duration::from_millis(50))
+            }
+            None => Duration::from_millis(50),
+        };
+        thread::sleep(sleep);
+    }
+}
+
+fn finish_reactive(
+    label: &str,
+    source: &mut SourceHandle,
+    stream: &mut Stream,
+) -> Result<(), CliError> {
+    source.stop();
+    let source_error = source.last_error();
+    stream.stop();
+    if let Some(err) = source_error {
+        return Err(CliError::Run(format!("{label} source error: {err}")));
+    }
     if let Some(err) = stream.last_error() {
         return Err(CliError::Run(format!("stream output error: {err}")));
     }
@@ -723,6 +1054,30 @@ fn parse_u8(value: &str, what: &str) -> Result<u8, CliError> {
 
 fn parse_u32(value: &str, what: &str) -> Result<u32, CliError> {
     value.parse::<u32>().map_err(|_| CliError::Usage(format!("invalid {what}: {value}")))
+}
+
+fn parse_fps(opts: &Opts, default: u32) -> Result<u32, CliError> {
+    let fps = match opts.value("--fps") {
+        Some(value) => parse_u32(
+            value, "fps",
+        )?,
+        None => default,
+    };
+    if fps == 0 || fps > 240 {
+        return Err(CliError::Usage(format!("fps must be between 1 and 240, got {fps}")));
+    }
+    Ok(fps)
+}
+
+fn parse_seconds(opts: &Opts) -> Result<f64, CliError> {
+    match opts.value("--seconds") {
+        Some(value) => value
+            .parse::<f64>()
+            .ok()
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .ok_or_else(|| CliError::Usage(format!("invalid seconds: {value}"))),
+        None => Ok(0.0),
+    }
 }
 
 fn parse_rgb(values: &[String]) -> Result<Rgb, CliError> {

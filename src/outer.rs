@@ -56,6 +56,8 @@ impl OuterLed {
     pub const FAN_TOP: Self = Self(7);
     pub const NAMED: [Self; 6] =
         [Self::FRONT, Self::CHASE, Self::CPU, Self::FAN_BOTTOM, Self::FAN_MIDDLE, Self::FAN_TOP];
+    pub const ALL: [Self; 8] =
+        [Self(1), Self(2), Self(3), Self(4), Self(5), Self(6), Self(7), Self(8)];
 
     pub const fn from_id(id: u8) -> Option<Self> {
         if id >= 1 && id <= 8 { Some(Self(id)) } else { None }
@@ -399,6 +401,10 @@ mod tests {
         assert_eq!(
             OuterLed::from_id(3).unwrap().name(),
             None
+        );
+        assert_eq!(
+            OuterLed::ALL.iter().map(|led| led.id()).collect::<Vec<_>>(),
+            (1..=8).collect::<Vec<_>>()
         );
     }
 

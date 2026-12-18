@@ -107,7 +107,7 @@ impl Controller {
             error = Some(err);
         }
         if let Some(outer) = &mut self.outer {
-            for led in OuterLed::NAMED {
+            for led in OuterLed::ALL {
                 if let Err(err) = outer.set_off(
                     led,
                     OuterPower::On,
